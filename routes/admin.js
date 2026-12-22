@@ -109,16 +109,18 @@ router.post('/api/admin/calendar/sync', requireAdmin, async (req, res) => {
   } catch (err) { res.status(502).json({ success: false, error: err.message }); }
 });
 
-// Confirming turns the held time "busy" and sends the customer the Outlook invitation (once).
+// Confirming turns the held time "busy" and sends the customer the Outlook invitation. Pressing it again
+// does nothing once sent, but does send it if it never went out (failed, or confirmed before the calendar).
 router.patch('/api/admin/bookings/:id', requireAdmin, async (req, res) => {
   const { status, admin_notes } = req.body;
   const before = db.prepare('SELECT * FROM bookings WHERE id = ?').get(req.params.id);
   db.prepare('UPDATE bookings SET status = COALESCE(?, status), admin_notes = COALESCE(?, admin_notes) WHERE id = ?').run(status ?? null, admin_notes ?? null, req.params.id);
-  if (!before || status !== 'confirmed' || before.status === 'confirmed' || !calendar.configured()) return res.json({ success: true });
+  if (!before || status !== 'confirmed' || before.invite_sent_at || !calendar.configured()) return res.json({ success: true });
   try {
     const put = await bookingsLib.putOnCalendar(db, before.id);
     if (put.status !== 'added') throw new Error(put.error);
     await calendar.confirmBooking(db.prepare('SELECT * FROM bookings WHERE id = ?').get(before.id));
+    db.prepare("UPDATE bookings SET invite_sent_at = datetime('now') WHERE id = ?").run(before.id);
     res.json({ success: true, invited: true });
   } catch (err) {
     res.json({ success: true, invited: false, warning: 'Marked Confirmed, but the invitation was not sent: ' + err.message });

@@ -118,6 +118,19 @@ test('Confirm invites the customer once; delete removes the event', async () => 
   assert.ok(graphCalls.some(c => c.method === 'DELETE'));
 });
 
+test('an invitation that never went out can still be sent with Confirm', async () => {
+  const row = db.prepare("SELECT * FROM bookings WHERE preferred_time = '1:00 PM'").get();
+  db.prepare("UPDATE bookings SET status = 'confirmed' WHERE id = ?").run(row.id); // confirmed before any invite
+  const patches = () => graphCalls.filter(c => c.method === 'PATCH').length;
+  const sent = patches();
+  graphDown = true;
+  assert.equal((await request('PATCH', `/api/admin/bookings/${row.id}`, { status: 'confirmed' })).data.invited, false);
+  graphDown = false;
+  assert.equal((await request('PATCH', `/api/admin/bookings/${row.id}`, { status: 'confirmed' })).data.invited, true);
+  await request('PATCH', `/api/admin/bookings/${row.id}`, { status: 'confirmed' });
+  assert.equal(patches(), sent + 2, 'one failed try, one sent, nothing after');
+});
+
 test('if Outlook is down the request still arrives, flagged, with a calendar file', async () => {
   graphDown = true; mails.length = 0;
   assert.equal((await request('POST', '/api/booking', form({ preferred_date: '2027-01-12' }))).status, 200);
