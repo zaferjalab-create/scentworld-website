@@ -20,7 +20,9 @@ const { scheduleCampaignEmails } = require('./lib/campaign-emails');
 const { stripeShippingOption, shippingRules } = require('./lib/shipping');
 const { syncStripeCatalogue, saleSettings } = require('./lib/stripe-catalog');
 const { notifyOwnerOfOrder, customerOrderDetails } = require('./lib/order-emails');
-const { notifyBooking, notifyQuote } = require('./lib/lead-emails');
+const { notifyBooking, notifyQuote, bookingThread } = require('./lib/lead-emails');
+const bookings = require('./lib/bookings');
+const calendar = require('./lib/outlook-calendar');
 const { parseSizes, inStock, withStock } = require('./lib/sizes');
 const { activeCampaign, promoProduct } = require('./lib/promo');
 const { unsubscribe } = require('./lib/campaign-emails');
@@ -298,18 +300,33 @@ app.post('/api/contact', formLimiter, (req, res) => {
 });
 
 // Booking / Consultation
-app.post('/api/booking', formLimiter, (req, res) => {
+// Times already taken on a day (website requests + the Outlook calendar), so the form can grey them out.
+app.get('/api/booking/taken', async (req, res) => {
+  res.json({ success: true, taken: await bookings.takenSlots(db, req.query.date) });
+});
+
+app.post('/api/booking', formLimiter, async (req, res) => {
   try {
     const { first_name, last_name, email, phone, business_name, preferred_date, preferred_time, topic, message, space_type, space_size } = req.body;
     // A consultation is a call: a phone number is required (the form says so too).
     if (!first_name || !last_name || !email || !String(phone || '').trim() || !preferred_date || !preferred_time) {
       return res.status(400).json({ success: false, error: 'Please fill in all required fields, including a phone number.' });
     }
-    const stmt = db.prepare(`INSERT INTO bookings (first_name, last_name, email, phone, business_name, preferred_date, preferred_time, topic, message, space_type, space_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    stmt.run(first_name, last_name, email, phone || null, business_name || null, preferred_date, preferred_time, topic || null, message || null, space_type || null, space_size || null);
-    notifyBooking({ first_name, last_name, email, phone, business_name, preferred_date, preferred_time, topic, message, space_type, space_size })
+    const meeting_type = req.body.meeting_type === 'in_person' ? 'in_person' : 'teams';
+    const meeting_address = meeting_type === 'in_person' ? String(req.body.meeting_address || '').trim().slice(0, 200) || null : null;
+    if ((await bookings.takenSlots(db, preferred_date)).includes(preferred_time)) {
+      return res.status(409).json({ success: false, error: `Sorry, ${preferred_time} on that day is already taken. Please choose another time.` });
+    }
+    const id = db.prepare(`INSERT INTO bookings (first_name, last_name, email, phone, business_name, preferred_date, preferred_time, topic, message, space_type, space_size, meeting_type, meeting_address) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(first_name, last_name, email, phone || null, business_name || null, preferred_date, preferred_time, topic || null, message || null, space_type || null, space_size || null, meeting_type, meeting_address).lastInsertRowid;
+    const booking = db.prepare('SELECT * FROM bookings WHERE id = ?').get(id);
+    // Block the calendar first so the alert can say whether it worked. The visitor does not wait.
+    bookings.putOnCalendar(db, id)
+      .then(cal => notifyBooking(booking, cal))
       .catch(err => console.error('Booking notification failed:', err.message));
-    sendConfirmation(email, first_name, 'booking', `${preferred_date} at ${preferred_time}\nTopic: ${topic || 'General Consultation'}`);
+    sendConfirmation(email, first_name, 'booking',
+      `${preferred_date} at ${preferred_time} (Halifax time)\n${meeting_type === 'teams' ? 'Online on Microsoft Teams' : 'In person' + (meeting_address ? ' at ' + meeting_address : ' at ' + calendar.OFFICE)}\nTopic: ${topic || 'General Consultation'}`,
+      bookingThread(booking));
     res.json({ success: true, message: 'Consultation booked! We\'ll confirm your time slot within 24 hours.' });
   } catch (err) {
     console.error('Booking error:', err);
@@ -1022,6 +1039,7 @@ if (process.env.NODE_ENV !== 'test') app.listen(PORT, () => {
   scheduleReviewRequests();
   scheduleShipmentRefresh(db);
   scheduleCampaignEmails(db);
+  bookings.syncUpcoming(db).catch(e => console.error('Calendar sync failed:', e.message));
   if (process.env.NODE_ENV === 'production') backfillOrderDetails();
   syncStripeCatalogIfDue();
   setInterval(syncStripeCatalogIfDue, 15 * 60 * 1000).unref(); // picks up the sale start/end

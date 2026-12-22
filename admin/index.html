@@ -144,7 +144,7 @@ tr.row-new:hover td{background:rgba(255,90,60,.11)}
     <div class="section" id="sec-bookings">
       <h1 class="page-title">Consultations</h1>
       <p class="page-desc">Manage booking requests and schedule consultations.</p>
-      <div class="card"><div class="card-head"><h3>All Bookings</h3></div><table><thead><tr><th>Name</th><th>Email</th><th>Date</th><th>Time</th><th>Topic</th><th>Status</th><th>Actions</th></tr></thead><tbody id="tbl-bookings"></tbody></table></div>
+      <div class="card"><div class="card-head"><h3>All Bookings</h3><div class="card-actions"><button class="btn btn-sm btn-outline" onclick="syncCalendar(this)">Check calendar connection</button></div></div><table><thead><tr><th>Name</th><th>Email</th><th>Date</th><th>Time</th><th>Topic</th><th>Status</th><th>Actions</th></tr></thead><tbody id="tbl-bookings"></tbody></table></div>
     </div>
 
     <!-- SUBSCRIBERS -->
@@ -654,14 +654,22 @@ async function loadBookings(){
   document.getElementById('tbl-bookings').innerHTML=d.bookings.map(b=>`<tr class="${b.status==='pending'?'row-new':''}">
     <td>${esc(b.first_name)} ${esc(b.last_name)}<br><small style="color:var(--txt2)">${esc(b.business_name||'')}</small></td>
     <td>${esc(b.email)}<br><small style="color:var(--txt2)">${esc(b.phone||'')}</small></td>
-    <td>${esc(b.preferred_date)}</td><td>${esc(b.preferred_time)}</td>
+    <td>${esc(b.preferred_date)}</td><td>${esc(b.preferred_time)}<div style="font-size:.75rem;color:var(--txt2);margin-top:.2rem">${b.meeting_type==='in_person'?'In person'+(b.meeting_address?': '+esc(b.meeting_address):' at Quinpool Rd'):b.meeting_type==='teams'?'Microsoft Teams':''}${/^https:/.test(b.online_url||'')?' · <a href="'+esc(b.online_url)+'" target="_blank" rel="noopener">Join link</a>':''}${b.calendar_event_id?'<br>On calendar':d.calendarConnected?'<br><span style="color:var(--new)">Not on calendar</span>':''}</div></td>
     <td>${esc(b.topic||'-')}${(b.space_type||b.space_size)?`<br><small style="color:var(--txt2)">${esc([b.space_type,b.space_size].filter(Boolean).join(' · '))}</small>`:''}${b.message?`<div style="font-size:.78rem;color:var(--txt2);margin-top:.3rem;white-space:pre-wrap;max-width:320px">“${esc(b.message)}”</div>`:''}</td>
     <td><span class="badge badge-${b.status==='pending'?'pending':b.status==='confirmed'?'done':'new'}">${esc(b.status)}</span></td>
-    <td><button class="btn btn-sm btn-ok" onclick="updateBooking(${b.id},'confirmed')">Confirm</button> <button class="btn btn-sm btn-err" onclick="deleteBooking(${b.id})">✕</button></td>
+    <td><button class="btn btn-sm btn-ok" onclick="confirmBooking(${b.id},${d.calendarConnected})">Confirm</button> <button class="btn btn-sm btn-err" onclick="deleteBooking(${b.id})">✕</button></td>
   </tr>`).join('')||'<tr><td colspan="7" class="empty">No bookings yet</td></tr>';
 }
-async function updateBooking(id,status){await fetch(API+'/bookings/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({status})});loadBookings();loadDashboard();}
-async function deleteBooking(id){if(!confirm('Delete this booking?'))return;await fetch(API+'/bookings/'+id,{method:'DELETE'});loadBookings();loadDashboard();}
+async function updateBooking(id,status){const d=await (await fetch(API+'/bookings/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({status})})).json();if(d.warning)alert(d.warning);else if(d.invited)alert('Confirmed. The customer has been sent the calendar invitation.');loadBookings();loadDashboard();}
+function confirmBooking(id,invites){if(invites&&!confirm('Confirm this time and email the customer a calendar invitation?'))return;updateBooking(id,'confirmed');}
+async function syncCalendar(btn){
+  btn.disabled=true;
+  try{const d=await (await fetch(API+'/calendar/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).json();
+    alert(d.success?'Connected to '+d.mailbox+'. '+d.added+' upcoming booking(s) added'+(d.failed?', '+d.failed+' failed.':'.'):d.error);loadBookings();
+  }catch(e){alert('Could not check the calendar.');}
+  btn.disabled=false;
+}
+async function deleteBooking(id){if(!confirm('Delete this booking?'))return;const d=await (await fetch(API+'/bookings/'+id,{method:'DELETE'})).json();if(d.warning)alert(d.warning);loadBookings();loadDashboard();}
 
 // Subscribers
 async function loadSubscribers(){

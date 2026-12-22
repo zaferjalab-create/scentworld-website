@@ -9,6 +9,8 @@ const { snapshotDb } = require('../lib/backup');
 const { sendNotification } = require('../lib/email');
 const campaignEmails = require('../lib/campaign-emails');
 const carriers = require('../lib/carriers');
+const calendar = require('../lib/outlook-calendar');
+const bookingsLib = require('../lib/bookings');
 const { sendShippedEmail } = require('../lib/order-emails');
 
 module.exports = function adminRoutes({ ADMIN_BASE, loginLimiter, REPO_IMG_DIR, UPLOAD_IMG_DIR, syncStripeCatalog, importInPerson }) {
@@ -94,19 +96,43 @@ router.delete('/api/admin/contacts/:id', requireAdmin, (req, res) => {
 
 // Bookings CRUD
 router.get('/api/admin/bookings', requireAdmin, (req, res) => {
-  const bookings = db.prepare('SELECT * FROM bookings ORDER BY created_at DESC').all();
-  res.json({ success: true, bookings });
+  const rows = db.prepare('SELECT * FROM bookings ORDER BY created_at DESC').all();
+  res.json({ success: true, bookings: rows, calendarConnected: calendar.configured() });
 });
 
-router.patch('/api/admin/bookings/:id', requireAdmin, (req, res) => {
+// Is the Outlook calendar reachable? Also puts any upcoming request that is missing onto it.
+router.post('/api/admin/calendar/sync', requireAdmin, async (req, res) => {
+  if (!calendar.configured()) return res.status(400).json({ success: false, error: 'The Outlook calendar is not connected yet (MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET in Railway).' });
+  try {
+    await calendar.busyOn(new Date().toISOString().slice(0, 10));
+    res.json({ success: true, mailbox: calendar.mailbox(), ...(await bookingsLib.syncUpcoming(db)) });
+  } catch (err) { res.status(502).json({ success: false, error: err.message }); }
+});
+
+// Confirming turns the held time "busy" and sends the customer the Outlook invitation (once).
+router.patch('/api/admin/bookings/:id', requireAdmin, async (req, res) => {
   const { status, admin_notes } = req.body;
+  const before = db.prepare('SELECT * FROM bookings WHERE id = ?').get(req.params.id);
   db.prepare('UPDATE bookings SET status = COALESCE(?, status), admin_notes = COALESCE(?, admin_notes) WHERE id = ?').run(status ?? null, admin_notes ?? null, req.params.id);
-  res.json({ success: true });
+  if (!before || status !== 'confirmed' || before.status === 'confirmed' || !calendar.configured()) return res.json({ success: true });
+  try {
+    const put = await bookingsLib.putOnCalendar(db, before.id);
+    if (put.status !== 'added') throw new Error(put.error);
+    await calendar.confirmBooking(db.prepare('SELECT * FROM bookings WHERE id = ?').get(before.id));
+    res.json({ success: true, invited: true });
+  } catch (err) {
+    res.json({ success: true, invited: false, warning: 'Marked Confirmed, but the invitation was not sent: ' + err.message });
+  }
 });
 
-router.delete('/api/admin/bookings/:id', requireAdmin, (req, res) => {
+router.delete('/api/admin/bookings/:id', requireAdmin, async (req, res) => {
+  const b = db.prepare('SELECT calendar_event_id FROM bookings WHERE id = ?').get(req.params.id);
   db.prepare('DELETE FROM bookings WHERE id = ?').run(req.params.id);
-  res.json({ success: true });
+  let warning;
+  if (b?.calendar_event_id && calendar.configured()) {
+    await calendar.removeBooking(b.calendar_event_id).catch(err => { warning = 'Deleted here, but remove it from Outlook by hand: ' + err.message; });
+  }
+  res.json({ success: true, warning });
 });
 
 // Subscribers CRUD

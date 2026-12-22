@@ -1054,6 +1054,13 @@ footer{background:var(--bg2);padding:4rem 4vw 1.5rem;border-top:1px solid var(--
           </select>
         </div>
       </div>
+      <div class="f-row"><label>How would you like to meet? *</label>
+        <select name="meeting_type" class="f-select" required>
+          <option value="teams">Online on Microsoft Teams</option>
+          <option value="in_person">In person (Halifax area)</option>
+        </select>
+      </div>
+      <div class="f-row" id="meetAddress" hidden><label>Where should we meet?</label><input type="text" name="meeting_address" class="f-input" maxlength="200" placeholder="Your business address, or leave blank for our office at 6156 Quinpool Road"></div>
       <div class="f-row"><label>What would you like to discuss?</label>
         <select name="topic" class="f-select">
           <option value="">Select topic</option>
@@ -1446,6 +1453,24 @@ document.querySelectorAll('.faq-q').forEach(btn => {
     }
   });
 });
+
+// Booking form: address only for in-person meetings, and grey out times already taken.
+(() => {
+  const f = document.getElementById('bookingForm');
+  if (!f) return;
+  const date = f.elements.preferred_date, time = f.elements.preferred_time, kind = f.elements.meeting_type;
+  kind.addEventListener('change', () => { document.getElementById('meetAddress').hidden = kind.value !== 'in_person'; });
+  date.addEventListener('change', async () => {
+    let taken = [];
+    try { taken = (await (await fetch('/api/booking/taken?date=' + encodeURIComponent(date.value))).json()).taken || []; } catch (e) {}
+    for (const o of time.options) {
+      if (!o.value) continue;
+      o.disabled = taken.includes(o.value);
+      o.textContent = o.disabled ? o.value + ' (taken)' : o.value;
+    }
+    if (time.selectedOptions[0] && time.selectedOptions[0].disabled) time.value = '';
+  });
+})();
 
 document.getElementById('newsBtn').addEventListener('click', async function () {
   const email = document.getElementById('newsEmail').value.trim();

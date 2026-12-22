@@ -736,6 +736,14 @@ try {
   console.error('❌ bookings space columns migration error:', e.message);
 }
 
+// Consultations: Teams or in person, and the Outlook calendar event made for each one.
+try {
+  const cols = db.prepare('PRAGMA table_info(bookings)').all().map(c => c.name);
+  for (const name of ['meeting_type', 'meeting_address', 'calendar_event_id', 'online_url']) if (!cols.includes(name)) db.exec(`ALTER TABLE bookings ADD COLUMN ${name} TEXT`);
+} catch (e) {
+  console.error('❌ bookings calendar columns migration error:', e.message);
+}
+
 // Orders keep the second address line (apartment / unit / suite) too.
 try {
   const cols = db.prepare('PRAGMA table_info(orders)').all().map(c => c.name);
