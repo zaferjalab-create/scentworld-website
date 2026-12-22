@@ -430,6 +430,18 @@ function deliveryEstimate() {
   return `${f(addBusinessDays(now, 4))} – ${f(addBusinessDays(now, 10))}`;
 }
 
+// Stripe caps a metadata value at 500 characters, so a longer item list is cut across
+// the keys items, items_2, items_3... and joined again when the order is recorded.
+function itemsToMetadata(items) {
+  const parts = JSON.stringify(items).match(/.{1,500}/gs);
+  return Object.fromEntries(parts.map((part, i) => [i ? `items_${i + 1}` : 'items', part]));
+}
+function itemsFromMetadata(metadata) {
+  let json = metadata.items;
+  for (let i = 2; metadata[`items_${i}`]; i++) json += metadata[`items_${i}`];
+  return JSON.parse(json);
+}
+
 app.post('/api/checkout', async (req, res) => {
   try {
     const { items } = req.body;
@@ -477,7 +489,7 @@ app.post('/api/checkout', async (req, res) => {
         },
         quantity: item.quantity,
       });
-      metaItems.push({ id: item.id, qty: item.quantity, s: item.size || undefined, p: unitPrice });
+      metaItems.push({ id: item.id, qty: item.quantity, s: sizes ? item.size : undefined, p: unitPrice });
       subtotal += unitPrice * item.quantity;
     }
 
@@ -504,7 +516,7 @@ app.post('/api/checkout', async (req, res) => {
       allow_promotion_codes: !activeCampaign(),
       success_url: `${base}/success.html?session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${base}/#products`,
-      metadata: { items: JSON.stringify(metaItems), ...orderSource.sourceForCheckout(req) },
+      metadata: { ...itemsToMetadata(metaItems), ...orderSource.sourceForCheckout(req) },
     });
 
     res.json({ success: true, url: session.url });
@@ -570,7 +582,7 @@ function recordOrderFromSession(session) {
   }
 
   if (session.metadata?.items) {
-    for (const item of JSON.parse(session.metadata.items)) {
+    for (const item of itemsFromMetadata(session.metadata)) {
       const p = db.prepare('SELECT * FROM products WHERE id = ?').get(item.id);
       if (!p) continue;
       const unitPrice = item.p || p.price;

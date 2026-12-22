@@ -81,6 +81,12 @@ const fakeStripe = http.createServer((req, res) => {
       res.statusCode = 400;
       return res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Stripe Tax has not been activated on your account.' } }));
     }
+    // Stripe's metadata limits: 50 keys, 40-character names, 500-character values.
+    const meta = [...params].map(([k, v]) => [/^metadata\[(.*)\]$/.exec(k)?.[1], v]).filter(([k]) => k !== undefined);
+    if (meta.length > 50 || meta.some(([k, v]) => k.length > 40 || v.length > 500)) {
+      res.statusCode = 400;
+      return res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Metadata values can have up to 500 characters.' } }));
+    }
     const catalogue = fakeCatalogue(req.method, req.url, params);
     if (catalogue) { res.statusCode = catalogue.status || 200; return res.end(JSON.stringify(catalogue.body)); }
     res.end(JSON.stringify({ id: 'cs_test_fake', object: 'checkout.session', url: 'https://checkout.stripe.com/c/pay/cs_test_fake' }));
@@ -599,6 +605,49 @@ test('paid checkout webhook records exactly one order, even when replayed', asyn
   assert.equal(ok.status, 200);
   const wrong = await postJson('/api/order-lookup', { order_number: rows[0].order_number, email: 'someone@else.com' });
   assert.equal(wrong.status, 404);
+});
+
+test('large carts check out and become complete orders (items split across metadata keys)', async () => {
+  // One line per product, oils (500 ml) first, repeated if needed to reach the 50-line maximum.
+  const products = db.prepare("SELECT * FROM products WHERE active = 1 ORDER BY category = 'oils' DESC, id").all();
+  const lines = Array.from({ length: 50 }, (_, i) => {
+    const p = products[i % products.length];
+    const size = p.sizes ? JSON.parse(p.sizes).filter(s => !s.sold_out).pop().label : undefined;
+    // A product without sizes ignores whatever size the browser sends.
+    return { id: p.id, quantity: (i % 3) + 1, size: size || 'x'.repeat(2000) };
+  });
+
+  for (const count of [20, 50]) {
+    const before = stripeCalls.length;
+    const r = await postJson('/api/checkout', { items: lines.slice(0, count) });
+    assert.equal(r.status, 200, `${count} lines: ${await r.text()}`);
+    const params = stripeCalls.slice(before).find(c => c.path === '/v1/checkout/sessions').params;
+    const metadata = {};
+    for (const [k, v] of params) {
+      const m = /^metadata\[(.+)\]$/.exec(k);
+      if (m) metadata[m[1]] = v;
+    }
+    assert.ok(metadata.items_2, 'items are split');
+
+    // Pay it: every line must reach the order.
+    const sid = `cs_test_big_${count}`;
+    assert.equal((await signedWebhook({ ...paidSession(sid), metadata })).status, 200);
+    const order = db.prepare('SELECT id FROM orders WHERE stripe_session_id = ?').get(sid);
+    const saved = db.prepare('SELECT * FROM order_items WHERE order_id = ? ORDER BY id').all(order.id);
+    assert.deepEqual(saved.map(i => [i.product_id, i.quantity, Math.round(i.unit_price * 100)]),
+      lines.slice(0, count).map((l, i) => [l.id, l.quantity, Number(params.get(`line_items[${i}][price_data][unit_amount]`))]));
+    assert.deepEqual(saved.map(i => i.product_name),
+      saved.map((_, i) => params.get(`line_items[${i}][price_data][product_data][name]`)));
+  }
+});
+
+test('sessions created before the split (single items key) still record their lines', async () => {
+  const old = Array.from({ length: 3 }, (_, i) => ({ id: i + 1, qty: i + 1 }));
+  const sid = 'cs_test_old_format';
+  await signedWebhook({ ...paidSession(sid), metadata: { items: JSON.stringify(old) } });
+  const order = db.prepare('SELECT id FROM orders WHERE stripe_session_id = ?').get(sid);
+  const saved = db.prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ? ORDER BY id').all(order.id);
+  assert.deepEqual(saved.map(i => ({ id: i.product_id, qty: i.quantity })), old);
 });
 
 test('unpaid session does not create an order', async () => {
